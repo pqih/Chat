@@ -2,7 +2,17 @@ const { createServer } = require("node:http");
 const { randomUUID, timingSafeEqual } = require("node:crypto");
 const cors = require("cors");
 const express = require("express");
+const { Pool } = require("pg");
 const { Server } = require("socket.io");
+
+if (!process.env.DATABASE_URL) {
+  throw new Error("Set DATABASE_URL to connect to the PostgreSQL database.");
+}
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+});
 
 const accounts = [
   { username: "Northern Head", key: process.env.CHAT_KEY_NORTH, envName: "CHAT_KEY_NORTH" },
@@ -23,7 +33,7 @@ if (new Set(accounts.map((account) => account.key)).size !== accounts.length) {
   throw new Error("Each account must have a unique key.");
 }
 
-const MAX_CHAT_HISTORY = 100;
+const MAX_CHAT_HISTORY = 200;
 const CENTER_ACCOUNT = "The Head";
 const GROUP_CHANNELS = {
   group: "Group chat",
@@ -48,7 +58,7 @@ function canAccessChannel(username, channel) {
   return Boolean(otherAccount && (username === CENTER_ACCOUNT || username === otherAccount));
 }
 
-function storeMessage(history, channel, username, message) {
+async function storeMessage(history, channel, username, message) {
   const savedMessage = {
     id: randomUUID(),
     channel,
@@ -56,11 +66,52 @@ function storeMessage(history, channel, username, message) {
     message,
     created_at: new Date().toISOString(),
   };
+
+  await pool.query(
+    `INSERT INTO messages (id, channel, username, message, created_at)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [savedMessage.id, channel, username, message, savedMessage.created_at],
+  );
+
   history.push(savedMessage);
   if (history.length > MAX_CHAT_HISTORY) {
     history.shift();
   }
   return savedMessage;
+}
+
+async function initializeDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS messages (
+      id UUID PRIMARY KEY,
+      channel TEXT NOT NULL,
+      username TEXT NOT NULL,
+      message TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL
+    )
+  `);
+
+  const channels = [...Object.keys(GROUP_CHANNELS), ...Object.keys(DM_CHANNELS)];
+  const { rows } = await pool.query(
+    `SELECT id, channel, username, message, created_at
+     FROM (
+       SELECT id, channel, username, message, created_at,
+         ROW_NUMBER() OVER (PARTITION BY channel ORDER BY created_at DESC, id DESC) AS position
+       FROM messages
+       WHERE channel = ANY($1)
+     ) AS ranked_messages
+     WHERE position <= $2
+     ORDER BY channel, created_at, id`,
+    [channels, MAX_CHAT_HISTORY],
+  );
+
+  for (const row of rows) {
+    const history = groupHistories.get(row.channel) || directHistories.get(row.channel);
+    history.push({
+      ...row,
+      created_at: row.created_at.toISOString(),
+    });
+  }
 }
 
 const app = express();
@@ -214,7 +265,7 @@ io.on("connection", (socket) => {
     socket.emit("chat history", { channel, messages: history });
   });
 
-  socket.on("chat message", (payload, acknowledge) => {
+  socket.on("chat message", async (payload, acknowledge) => {
     const message = payload?.message;
     const channel = payload?.channel;
     if (typeof message !== "string" || !message.trim()) {
@@ -239,12 +290,22 @@ io.on("connection", (socket) => {
     }
 
     const history = groupHistories.get(channel) || directHistories.get(channel);
-    const savedMessage = storeMessage(
-      history,
-      channel,
-      socket.data.username,
-      message.trim().slice(0, 2000),
-    );
+    let savedMessage;
+    try {
+      savedMessage = await storeMessage(
+        history,
+        channel,
+        socket.data.username,
+        message.trim().slice(0, 2000),
+      );
+    } catch (error) {
+      console.error("Failed to save chat message:", error);
+      if (typeof acknowledge === "function") {
+        acknowledge({ ok: false, error: "Unable to save message. Please try again." });
+      }
+      return;
+    }
+
     const eventName = groupHistories.has(channel) ? "group message" : "dm message";
     io.to(channel).emit(eventName, {
       ...savedMessage,
@@ -257,6 +318,13 @@ io.on("connection", (socket) => {
 });
 
 const port = process.env.PORT || 3000;
-httpServer.listen(port, () => {
-  console.log(`Chat server listening on port ${port}`);
-});
+initializeDatabase()
+  .then(() => {
+    httpServer.listen(port, () => {
+      console.log(`Chat server listening on port ${port}`);
+    });
+  })
+  .catch((error) => {
+    console.error("Unable to initialize the chat database:", error);
+    process.exit(1);
+  });
