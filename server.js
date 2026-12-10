@@ -24,7 +24,45 @@ if (new Set(accounts.map((account) => account.key)).size !== accounts.length) {
 }
 
 const MAX_CHAT_HISTORY = 100;
-const chatHistory = [];
+const CENTER_ACCOUNT = "The Head";
+const GROUP_CHANNELS = {
+  group: "Group chat",
+  general: "General",
+  updates: "Updates & Planning",
+};
+const DM_CHANNELS = {
+  "dm-north": "Northern Head",
+  "dm-south": "Southern Head",
+  "dm-east": "Eastern Head",
+  "dm-west": "Western Head",
+};
+const groupHistories = new Map(Object.keys(GROUP_CHANNELS).map((channel) => [channel, []]));
+const directHistories = new Map(Object.keys(DM_CHANNELS).map((channel) => [channel, []]));
+
+function canAccessChannel(username, channel) {
+  if (groupHistories.has(channel)) {
+    return true;
+  }
+
+  const otherAccount = DM_CHANNELS[channel];
+  return Boolean(otherAccount && (username === CENTER_ACCOUNT || username === otherAccount));
+}
+
+function storeMessage(history, channel, username, message) {
+  const savedMessage = {
+    id: randomUUID(),
+    channel,
+    username,
+    message,
+    created_at: new Date().toISOString(),
+  };
+  history.push(savedMessage);
+  if (history.length > MAX_CHAT_HISTORY) {
+    history.shift();
+  }
+  return savedMessage;
+}
+
 const app = express();
 app.use(cors({ origin: "*" }));
 
@@ -44,7 +82,6 @@ io.on("connection", (socket) => {
   socket.data.username = null;
   socket.data.isTyping = false;
   socket.data.loginAttempts = 0;
-  let historyRequested = false;
 
   socket.on("authenticate", (value, acknowledge) => {
     if (typeof acknowledge !== "function") {
@@ -91,19 +128,54 @@ io.on("connection", (socket) => {
     }
 
     socket.data.username = accountName;
+    socket.data.typingChannel = null;
+    for (const channel of Object.keys(GROUP_CHANNELS)) {
+      socket.join(channel);
+    }
+
+    if (accountName === CENTER_ACCOUNT) {
+      for (const channel of Object.keys(DM_CHANNELS)) {
+        socket.join(channel);
+      }
+    } else {
+      const dmChannel = Object.entries(DM_CHANNELS)
+        .find(([, otherAccount]) => otherAccount === accountName)?.[0];
+      if (dmChannel) {
+        socket.join(dmChannel);
+      }
+    }
+
     io.emit("system message", { message: `${accountName} joined the chat.` });
     acknowledge({ ok: true, username: accountName });
   });
 
-  socket.on("typing", (isTyping) => {
-    if (typeof isTyping !== "boolean" || !socket.data.username || socket.data.isTyping === isTyping) {
+  socket.on("typing", (payload) => {
+    const channel = payload?.channel;
+    const isTyping = payload?.isTyping;
+    if (!socket.data.username || typeof isTyping !== "boolean" || !canAccessChannel(socket.data.username, channel)) {
+      return;
+    }
+
+    if (socket.data.isTyping && socket.data.typingChannel !== channel) {
+      socket.to(socket.data.typingChannel).emit("typing", {
+        socketId: socket.id,
+        username: socket.data.username,
+        channel: socket.data.typingChannel,
+        isTyping: false,
+      });
+      socket.data.isTyping = false;
+    }
+
+    if (socket.data.isTyping === isTyping && socket.data.typingChannel === channel) {
       return;
     }
 
     socket.data.isTyping = isTyping;
-    socket.broadcast.emit("typing", {
+    socket.data.typingChannel = isTyping ? channel : null;
+    socket.to(channel).emit("typing", {
       socketId: socket.id,
       username: socket.data.username,
+      channel,
       isTyping,
     });
   });
@@ -113,10 +185,11 @@ io.on("connection", (socket) => {
       return;
     }
 
-    if (socket.data.isTyping) {
-      socket.broadcast.emit("typing", {
+    if (socket.data.isTyping && socket.data.typingChannel) {
+      socket.to(socket.data.typingChannel).emit("typing", {
         socketId: socket.id,
         username: socket.data.username,
+        channel: socket.data.typingChannel,
         isTyping: false,
       });
     }
@@ -126,22 +199,24 @@ io.on("connection", (socket) => {
     });
   });
 
-  socket.on("load history", () => {
+  socket.on("load history", (channel) => {
     if (!socket.data.username) {
-      socket.emit("chat history error", { message: "Sign in to load chat history." });
+      socket.emit("chat history error", { channel, message: "Sign in to load chat history." });
       return;
     }
 
-    if (historyRequested) {
+    if (!canAccessChannel(socket.data.username, channel)) {
+      socket.emit("chat history error", { channel, message: "You cannot access this chat." });
       return;
     }
 
-    historyRequested = true;
-    socket.emit("chat history", chatHistory);
+    const history = groupHistories.get(channel) || directHistories.get(channel);
+    socket.emit("chat history", { channel, messages: history });
   });
 
   socket.on("chat message", (payload, acknowledge) => {
-    const message = typeof payload === "string" ? payload : payload?.message;
+    const message = payload?.message;
+    const channel = payload?.channel;
     if (typeof message !== "string" || !message.trim()) {
       if (typeof acknowledge === "function") {
         acknowledge({ ok: false, error: "Enter a message before sending." });
@@ -156,18 +231,22 @@ io.on("connection", (socket) => {
       return;
     }
 
-    const savedMessage = {
-      id: randomUUID(),
-      username: socket.data.username,
-      message: message.trim().slice(0, 2000),
-      created_at: new Date().toISOString(),
-    };
-    chatHistory.push(savedMessage);
-    if (chatHistory.length > MAX_CHAT_HISTORY) {
-      chatHistory.shift();
+    if (!canAccessChannel(socket.data.username, channel)) {
+      if (typeof acknowledge === "function") {
+        acknowledge({ ok: false, error: "You cannot send messages in this chat." });
+      }
+      return;
     }
 
-    io.emit("chat message", {
+    const history = groupHistories.get(channel) || directHistories.get(channel);
+    const savedMessage = storeMessage(
+      history,
+      channel,
+      socket.data.username,
+      message.trim().slice(0, 2000),
+    );
+    const eventName = groupHistories.has(channel) ? "group message" : "dm message";
+    io.to(channel).emit(eventName, {
       ...savedMessage,
       socketId: socket.id,
     });

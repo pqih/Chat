@@ -223,6 +223,37 @@
         box-shadow: 0 0 12px rgba(237, 106, 114, 0.4);
       }
 
+      .channel-nav {
+        display: flex;
+        gap: 8px;
+        overflow-x: auto;
+        padding: 12px 18px;
+        border-bottom: 1px solid #292a32;
+        scrollbar-width: thin;
+      }
+
+      .channel-tab {
+        flex: 0 0 auto;
+        padding: 8px 12px;
+        border: 1px solid transparent;
+        border-radius: 10px;
+        background: transparent;
+        color: #a4a5b0;
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .channel-tab:hover {
+        background: #22232a;
+        color: #e8e7ed;
+      }
+
+      .channel-tab[aria-pressed="true"] {
+        border-color: #3b3658;
+        background: #282538;
+        color: #c9c0ff;
+      }
+
       .messages {
         flex: 1;
         display: flex;
@@ -461,6 +492,10 @@
           padding: 18px;
         }
 
+        .channel-nav {
+          padding: 10px 12px;
+        }
+
         .messages {
           padding: 20px 18px;
         }
@@ -544,6 +579,16 @@
         </div>
       </header>
 
+      <nav class="channel-nav" id="channel-nav" aria-label="Chat channels">
+        <button class="channel-tab" type="button" data-channel="group" data-label="Group chat" aria-pressed="true">Group chat</button>
+        <button class="channel-tab" type="button" data-channel="general" data-label="General" aria-pressed="false">General</button>
+        <button class="channel-tab" type="button" data-channel="updates" data-label="Updates &amp; Planning" aria-pressed="false">Updates &amp; Planning</button>
+        <button class="channel-tab" type="button" data-channel="dm-north" data-account="Northern Head" data-label="DM: Northern Head" aria-pressed="false" hidden>DM: Northern Head</button>
+        <button class="channel-tab" type="button" data-channel="dm-south" data-account="Southern Head" data-label="DM: Southern Head" aria-pressed="false" hidden>DM: Southern Head</button>
+        <button class="channel-tab" type="button" data-channel="dm-east" data-account="Eastern Head" data-label="DM: Eastern Head" aria-pressed="false" hidden>DM: Eastern Head</button>
+        <button class="channel-tab" type="button" data-channel="dm-west" data-account="Western Head" data-label="DM: Western Head" aria-pressed="false" hidden>DM: Western Head</button>
+      </nav>
+
       <section class="messages" id="messages" aria-label="Messages" aria-live="polite" aria-relevant="additions">
         <div class="welcome" id="welcome">
           <div class="welcome-icon" aria-hidden="true">
@@ -574,7 +619,7 @@
 
     <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
     <script>
-      const SERVER_URL = "https://YOUR-RENDER-SERVICE.onrender.com";
+      const SERVER_URL = "https://onrender.com";
       const socket = io(SERVER_URL, { autoConnect: false });
       const entryGate = document.getElementById("entry-gate");
       const entryForm = document.getElementById("entry-form");
@@ -588,6 +633,8 @@
       const chat = document.querySelector(".chat");
       const connection = document.getElementById("connection");
       const connectionLabel = document.getElementById("connection-label");
+      const channelNav = document.getElementById("channel-nav");
+      const channelTabs = Array.from(channelNav.querySelectorAll("[data-channel]"));
       const messages = document.getElementById("messages");
       const welcome = document.getElementById("welcome");
       const form = document.getElementById("message-form");
@@ -595,8 +642,11 @@
       const sendButton = document.getElementById("send-button");
       const typingIndicator = document.getElementById("typing-indicator");
       const typingUsers = new Map();
+      const unreadCounts = new Map();
       const renderedMessageIds = new Set();
       const pendingEvents = [];
+      let activeChannel = "group";
+      let currentAccount = "";
       let typingTimeout;
       let isTyping = false;
       let historyLoaded = false;
@@ -646,7 +696,7 @@
         }
 
         isTyping = active;
-        socket.emit("typing", active);
+        socket.emit("typing", { channel: activeChannel, isTyping: active });
       }
 
       function enableAudio() {
@@ -707,8 +757,21 @@
       }
 
       function handleSystemMessage(payload) {
+        if (activeChannel !== "group") {
+          return;
+        }
+
         if (!historyLoaded) {
           pendingEvents.push({ type: "system", payload });
+          return;
+        }
+
+        addSystemMessage(payload);
+      }
+
+      function handleNotice(payload) {
+        if (!historyLoaded) {
+          pendingEvents.push({ type: "notice", payload });
           return;
         }
 
@@ -780,24 +843,41 @@
       }
 
       function handleIncomingMessage(payload) {
-        if (historyLoaded) {
-          addMessage(payload);
-        } else {
-          pendingEvents.push({ type: "chat", payload });
+        const channel = payload?.channel;
+        if (!channel) {
+          return;
         }
 
-        if (typeof payload === "string" || payload?.socketId !== socket.id) {
+        if (channel === activeChannel) {
+          if (historyLoaded) {
+            addMessage(payload);
+          } else {
+            pendingEvents.push({ type: "chat", payload });
+          }
+        } else {
+          unreadCounts.set(channel, (unreadCounts.get(channel) || 0) + 1);
+          updateChannelTabs();
+        }
+
+        if (payload.socketId !== socket.id) {
           playNotificationSound();
         }
       }
 
-      function finishHistoryLoad(history) {
-        if (!Array.isArray(history)) {
-          handleHistoryError({ message: "Chat history could not be loaded. Refresh the page to try again." });
+      function finishHistoryLoad(response) {
+        if (!response || response.channel !== activeChannel) {
           return;
         }
 
-        history.forEach(addMessage);
+        if (!Array.isArray(response.messages)) {
+          handleHistoryError({
+            channel: response.channel,
+            message: "Chat history could not be loaded. Refresh the page to try again.",
+          });
+          return;
+        }
+
+        response.messages.forEach(addMessage);
         historyLoaded = true;
 
         while (pendingEvents.length) {
@@ -811,6 +891,10 @@
       }
 
       function handleHistoryError(payload) {
+        if (payload?.channel && payload.channel !== activeChannel) {
+          return;
+        }
+
         historyLoaded = true;
         addSystemMessage(payload);
         while (pendingEvents.length) {
@@ -830,19 +914,64 @@
         messages.scrollTop = 0;
       }
 
+      function updateChannelTabs() {
+        for (const tab of channelTabs) {
+          const channel = tab.dataset.channel;
+          const isCenter = currentAccount === "The Head";
+          const account = tab.dataset.account;
+          tab.hidden = Boolean(account) && !isCenter && account !== currentAccount;
+          tab.setAttribute("aria-pressed", String(channel === activeChannel));
+
+          const label = account
+            ? isCenter
+              ? `DM: ${account}`
+              : "DM: The Head"
+            : tab.dataset.label;
+          const unread = unreadCounts.get(channel) || 0;
+          tab.textContent = unread ? `${label} (${unread})` : label;
+        }
+      }
+
+      function selectChannel(channel) {
+        if (!authenticated || channel === activeChannel) {
+          return;
+        }
+
+        clearTimeout(typingTimeout);
+        setTyping(false);
+        activeChannel = channel;
+        historyLoaded = false;
+        pendingEvents.length = 0;
+        unreadCounts.set(channel, 0);
+        typingUsers.clear();
+        updateTypingIndicator();
+        messageInput.value = "";
+        clearDisplayedHistory();
+        updateChannelTabs();
+        socket.emit("load history", channel);
+      }
+
       function enterChat(username) {
+        if (currentAccount !== username) {
+          activeChannel = "group";
+          unreadCounts.clear();
+        }
+        currentAccount = username;
         authenticated = true;
         accountGate.hidden = true;
         chat.hidden = false;
         document.querySelector(".subtitle").textContent = `Signed in as ${username}`;
+        updateChannelTabs();
         setConnectionState("connected", "Connected");
-        socket.emit("load history");
+        socket.emit("load history", activeChannel);
         messageInput.focus();
       }
 
       function showAccountGate(message) {
         authenticated = false;
         loginKey = "";
+        currentAccount = "";
+        activeChannel = "group";
         chat.hidden = true;
         accountGate.hidden = false;
         accountStatus.textContent = message;
@@ -912,12 +1041,18 @@
         setConnectionState("disconnected", "Connection failed");
         accountStatus.textContent = "Couldn't connect. Check the server URL and try again.";
       });
-      socket.on("chat message", handleIncomingMessage);
+      socket.on("group message", handleIncomingMessage);
+      socket.on("dm message", handleIncomingMessage);
       socket.on("chat history", finishHistoryLoad);
       socket.on("chat history error", handleHistoryError);
       socket.on("system message", handleSystemMessage);
       socket.on("typing", (payload) => {
-        if (!payload || typeof payload.socketId !== "string" || payload.socketId === socket.id) {
+        if (
+          !payload ||
+          typeof payload.socketId !== "string" ||
+          payload.socketId === socket.id ||
+          payload.channel !== activeChannel
+        ) {
           return;
         }
 
@@ -929,6 +1064,10 @@
 
         updateTypingIndicator();
       });
+
+      for (const tab of channelTabs) {
+        tab.addEventListener("click", () => selectChannel(tab.dataset.channel));
+      }
 
       messageInput.addEventListener("input", () => {
         clearTimeout(typingTimeout);
@@ -969,12 +1108,12 @@
         setTyping(false);
         sending = true;
         sendButton.disabled = true;
-        socket.timeout(10000).emit("chat message", { message }, (error, result) => {
+        socket.timeout(10000).emit("chat message", { channel: activeChannel, message }, (error, result) => {
           sending = false;
           sendButton.disabled = !socket.connected || !authenticated;
 
           if (error || !result?.ok) {
-            handleSystemMessage({
+            handleNotice({
               message: result?.error || "Could not confirm that your message was saved. Please try again.",
             });
             return;
